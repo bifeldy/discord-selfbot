@@ -421,7 +421,7 @@ async function worker(userNik, cookies) {
 }
 
 async function presensiwfh(current_date, userNik, cookies, bulan = null, tahun = null) {
-  const url = `${jsonData.irk.baseUri}/presensiwfh`;
+  const url = `${jsonData.irk.baseUri}/presensi/wfh`;
 
   const options = {
     method: 'POST',
