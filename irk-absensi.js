@@ -554,15 +554,16 @@ async function sendNotif(msg, userNik = null) {
       webpush.setVapidDetails(`mailto:${botEmail}`, vapid.publicKey, vapid.privateKey);
 
       let msgClean = msg.replace(/<@[0-9]+>/g, '[@DiscordUser]');
-
-      await webpush.sendNotification(
-        accountData.pushSubscription,
-        JSON.stringify({
-          title: 'IRK Absen',
-          body: msgClean,
-          url: `/ui?nik=${accountData.nik}`
-        })
-      );
+      if (!msgClean.toUpperCase().includes('[ERROR]')) {
+        await webpush.sendNotification(
+          accountData.pushSubscription,
+          JSON.stringify({
+            title: 'IRK Absen',
+            body: msgClean,
+            url: `/ui?nik=${accountData.nik}`
+          })
+        );
+      }
     }
     catch (e) {
       const statusCode = e.statusCode || e.status;
