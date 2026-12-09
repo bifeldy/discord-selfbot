@@ -65,7 +65,7 @@ const isValidTime = (val) => {
 
 const toMinutes = (timeStr) => {
   const [hours, minutes] = timeStr.split(':').map(Number);
-  return hours * 60 + minutes;
+  return hours * 60 + (minutes || 0);
 }
 
 // -- --
@@ -885,7 +885,8 @@ async function addEditIrk(discordId, msgData) {
         return `<@${discordId}> ${userNik} :: [PAGI] Format 'hh24:mm' (Pakai : Titik 2) Tidak Valid`;
       }
 
-      if (jamPagi >= maxPagi && jamPagi <= minSore) {
+      const minPagi = toMinutes(jamPagi);
+      if (minPagi >= maxPagi && minPagi <= minSore) {
         return `<@${discordId}> ${userNik} :: [PAGI] Waktu Berada Di Rentang Waktu Yang Salah / Telat Masuk`;
       }
 
@@ -902,7 +903,8 @@ async function addEditIrk(discordId, msgData) {
         return `<@${discordId}> ${userNik} :: [SORE] Format 'hh24:mm' Tidak Valid`;
       }
 
-      if (jamSore >= maxPagi && jamSore <= minSore) {
+      const minSore = toMinutes(jamSore);
+      if (minSore >= maxPagi && minSore <= minSore) {
         return `<@${discordId}> ${userNik} :: [SORE] Waktu Berada Di Rentang Waktu Yang Salah / Pulang Lebih Awal`;
       }
 

@@ -537,10 +537,10 @@ server.get('/ui', (req, res) => {
               <input type="time" id="targetSore" value="23:58" min="12:00" max="23:59" required />
             </div>
             <div class="form-group form-group-full-sm" style="margin-bottom: 0;">
-              <label>Absen Juga Saat WFO</label>
+              <label>Tetap Absen Saat WFO</label>
               <select id="absenWfo">
-                <option value="0">Tidak</option>
                 <option value="1">Ya, Pakai Target</option>
+                <option value="0">Tidak Perlu</option>
               </select>
             </div>
           </div>
