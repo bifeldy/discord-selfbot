@@ -196,7 +196,8 @@ server.post('/api/account', async (req, res) => {
       payload.targetPagi,
       payload.targetSore,
       payload.latitude,
-      payload.longitude
+      payload.longitude,
+      payload.absenWfo
     ];
 
     const result = await addEditIrk(null, msgData);
@@ -460,11 +461,11 @@ server.get('/ui', (req, res) => {
       <style>
         body { font-family: sans-serif; background-color: #2c2f33; color: white; padding: 20px; }
         .container { max-width: 600px; margin: auto; background: #23272a; padding: 20px; border-radius: 8px; }
-        .form-row { display: flex; gap: 10px; margin-bottom: 15px; }
-        .form-group { flex: 1; margin-bottom: 15px; }
+        .form-row { display: flex; flex-wrap: wrap; gap: 15px 10px; margin-bottom: 15px; align-items: flex-end; }
+        .form-group { flex: 1; min-width: 120px; margin-bottom: 15px; }
         label { display: block; margin-bottom: 5px; font-size: 14px; color: #b9bbbe; }
-        input { width: 100%; padding: 10px; box-sizing: border-box; border-radius: 4px; border: 1px solid #202225; background: #40444b; color: white; }
-        input:focus { outline: none; border-color: #7289da; }
+        input, select { width: 100%; padding: 10px; box-sizing: border-box; border-radius: 4px; border: 1px solid #202225; background: #40444b; color: white; }
+        input:focus, select:focus { outline: none; border-color: #7289da; }
         button { width: 100%; padding: 12px; background: #5865F2; color: white; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 16px; margin-top: 10px; }
         button:hover { background: #4752C4; }
 
@@ -477,6 +478,9 @@ server.get('/ui', (req, res) => {
 
         .btn-locate { background: #f04747; margin-bottom: 15px; }
         .btn-locate:hover { background: #d84040; }
+        @media (max-width: 600px) {
+          .form-group.form-group-full-sm { flex: 1 1 100%; }
+        }
       </style>
     </head>
     <body>
@@ -531,6 +535,13 @@ server.get('/ui', (req, res) => {
             <div class="form-group" style="margin-bottom: 0;">
               <label>Target Pulang (Sore)</label>
               <input type="time" id="targetSore" value="23:58" min="12:00" max="23:59" required />
+            </div>
+            <div class="form-group form-group-full-sm" style="margin-bottom: 0;">
+              <label>Absen Juga Saat WFO</label>
+              <select id="absenWfo">
+                <option value="0">Tidak</option>
+                <option value="1">Ya, Pakai Target</option>
+              </select>
             </div>
           </div>
 
@@ -756,7 +767,8 @@ server.get('/ui', (req, res) => {
             targetPagi: document.getElementById('targetPagi').value,
             targetSore: document.getElementById('targetSore').value,
             latitude: document.getElementById('latitude').value,
-            longitude: document.getElementById('longitude').value
+            longitude: document.getElementById('longitude').value,
+            absenWfo: document.getElementById('absenWfo').value
           };
           const response = await fetch('/api/account', {
             method: 'POST',

@@ -626,7 +626,7 @@ async function logNotify(msg, userNik, discordClient = null) {
 
 // -- --
 
-async function startIrk(current_date, discordId, userNik, userPassword, lat = null, lon = null, discordClient = null, checkOnly = false, forceRun = false) {
+async function startIrk(current_date, discordId, userNik, userPassword, lat = null, lon = null, absenWfo = false, discordClient = null, checkOnly = false, forceRun = false) {
   if (!forceRun) {
     const randomDelay = (Math.floor(Math.random() * (30 - 15 + 1)) + 15) * 1000;
     await delay(randomDelay);
@@ -695,7 +695,7 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
       return false;
     }
 
-    if (_tempResponseData.data.length <= 0) {
+    if (!absenWfo && !forceRun && _tempResponseData.data.length <= 0) {
       await logger(`<@${discordId}> ${maskedNik} :: [PRESENSIWFH] Skip, Kosong - Tidak Punya Jadwal WFH ~`);
       return true;
     }
@@ -705,7 +705,7 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
     const isTargetWfhToday = tanggal_wfh.includes(current_yyyyMMdd_dashHyphens);
 
     if (!isPresensiAvailable || !isTargetWfhToday) {
-      if (!forceRun) {
+      if (checkOnly || (!absenWfo && !forceRun)) {
         await logger(`<@${discordId}> ${maskedNik} :: [JADWAL] ${dayName} :: Tidak Ada WFH, Mungkin Masuk Kantor / Libur Nasional ~`);
         return true;
       }
@@ -752,7 +752,8 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
       }
     }
 
-    const presensipostResponse = await presensipost(userNik, cookies, forceRun ? null : lat, forceRun ? null : lon);
+    const wfoOrForceRun = absenWfo || forceRun;
+    const presensipostResponse = await presensipost(userNik, cookies, wfoOrForceRun ? null : lat, wfoOrForceRun ? null : lon);
     _tempResponseData = await presensipostResponse.json();
     if (!presensipostResponse.ok || _tempResponseData.statuscode < 200 || _tempResponseData.statuscode > 299 || _tempResponseData.status === 0) {
       const errMsg = _tempResponseData.message || _tempResponseData.result || 'Terjadi Kesalahan ~';
@@ -807,8 +808,9 @@ async function addEditIrk(discordId, msgData) {
     let jamSore = null;
     let lat = null;
     let lon = null;
+    let absenWfo = null;
 
-    if (msgData.length === 2 || msgData.length === 4 || msgData.length === 5 || msgData.length === 6) {
+    if (msgData.length === 2 || msgData.length === 4 || msgData.length === 5 || msgData.length === 6 || msgData.length === 7) {
       userNik = msgData[0];
       userPassword = msgData[1];
 
@@ -829,6 +831,10 @@ async function addEditIrk(discordId, msgData) {
       else if (msgData.length >= 6) {
         lat = msgData[4];
         lon = msgData[5];
+      }
+
+      if (msgData.length === 7) {
+        absenWfo = msgData[6] === '1' || msgData[6].toLowerCase() === 'true' ? true : false;
       }
     }
     else if (discordId) {
@@ -920,6 +926,7 @@ async function addEditIrk(discordId, msgData) {
       jsonData.irk.accounts[idx].longitude = lon;
       jsonData.irk.accounts[idx].inactive = false;
       jsonData.irk.accounts[idx].error_count = 0;
+      jsonData.irk.accounts[idx].absenWfo = absenWfo;
     }
     else {
       jsonData.irk.accounts.push({
@@ -931,7 +938,8 @@ async function addEditIrk(discordId, msgData) {
         latitude: lat,
         longitude: lon,
         inactive: false,
-        error_count: 0
+        error_count: 0,
+        absenWfo: absenWfo
       });
     }
 
@@ -941,6 +949,7 @@ async function addEditIrk(discordId, msgData) {
     return `
       <@${discordId}> ${userNik}
       (Target Pagi = ${jamPagi}, Sore = ${jamSore} +:30/)
+      Absen WFO Juga = ${absenWfo ? 'Ya' : 'Tidak'}
       [Lat (Y) = ${lat}, Lon (X) = ${lon}]
       ${alamat.mapLinks.join('\n')}
       OSM :: ${alamat.openStreetMap}
@@ -1142,6 +1151,7 @@ async function processAccount(credential, current_date, discordClient, current_y
         credential.password,
         credential.latitude,
         credential.longitude,
+        credential.absenWfo,
         discordClient,
         checkOnly,
         forceRun
