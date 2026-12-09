@@ -4,22 +4,19 @@ const readline = require('node:readline');
 
 const { Client, TextChannel, version } = require('discord.js');
 const { fastify } = require('fastify');
-const { Mutex } = require('async-mutex');
 
 const fetch = require('node-fetch');
 const webpush = require('web-push');
 
-const { addEditIrk, startCron, infoCoordAddr, forceOfficeCheckin } = require('./irk-absensi');
+const { addEditIrk, startCron, infoCoordAddr, forceOfficeCheckin, clearLogs } = require('./irk-absensi');
+const { readConfigSync, writeConfigAtomicSync, readConfig, updateConfig } = require('./config-store');
 
-const mtx = new Mutex();
-
-const jsonConfig = 'config.json';
-let jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+let jsonData = readConfigSync();
 
 if (!jsonData.vapid) {
   const vapidKeys = webpush.generateVAPIDKeys();
   jsonData.vapid = vapidKeys;
-  fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
+  writeConfigAtomicSync(jsonData);
   console.log('[🔑 VAPID Keys] Kunci baru berhasil di-generate dan disimpan ke config!');
 }
 
@@ -189,7 +186,7 @@ server.get('/', (req, res) => {
 // Endpoint untuk menyimpan/mengupdate akun
 server.post('/api/account', async (req, res) => {
   try {
-    const payload = req.body;
+    const payload = req.body || {};
     const msgData = [
       payload.nik,
       payload.password,
@@ -200,14 +197,18 @@ server.post('/api/account', async (req, res) => {
       payload.absenWfo
     ];
 
-    const result = await addEditIrk(null, msgData);
+    const result = await addEditIrk(null, msgData, true);
 
-    jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+    jsonData = await readConfig();
 
-    res.code(200).send({ success: true, message: result });
+    if (!result.success) {
+      return res.code(400).send({ success: false, message: result.message, error: result.message });
+    }
+
+    return res.code(200).send({ success: true, message: result.message });
   }
   catch (err) {
-    res.code(500).send({ success: false, error: err.message });
+    return res.code(500).send({ success: false, error: err.message });
   }
 });
 
@@ -219,7 +220,7 @@ server.post('/api/account/load', async (req, res) => {
       return res.code(400).send({ success: false, error: 'NIK dan password wajib diisi' });
     }
 
-    const config = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+    const config = await readConfig();
     const account = (config.irk?.accounts || []).find(a => {
       if (typeof a.nik !== 'string' || typeof a.password !== 'string') {
         return false;
@@ -383,39 +384,50 @@ server.get('/api/vapidPublicKey', (req, res) => {
 });
 
 server.post('/api/subscribe', async (req, res) => {
-  const release = await mtx.acquire();
   try {
-    const { nik, password, subscription } = req.body;
+    const { nik, password, subscription } = req.body || {};
     if (!nik || !password || !subscription) {
       return res.code(400).send({ error: 'Data tidak lengkap' });
     }
 
-    let config = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
-    const idx = config.irk.accounts.findIndex(a => a.nik === nik && a.password === password);
+    const { config: updatedConfig, result: found } = await updateConfig(config => {
+      const idx = (config.irk?.accounts || []).findIndex(a => {
+        if (typeof a.nik !== 'string' || typeof a.password !== 'string') {
+          return false;
+        }
+        if (a.nik !== String(nik)) {
+          return false;
+        }
+        const storedPass = Buffer.from(a.password, 'utf8');
+        const inputPass = Buffer.from(String(password), 'utf8');
+        return storedPass.length === inputPass.length && crypto.timingSafeEqual(storedPass, inputPass);
+      });
 
-    if (idx !== -1) {
+      if (idx === -1) {
+        return false;
+      }
+
       config.irk.accounts[idx].pushSubscription = subscription; // Simpan token browser!
-      fs.writeFileSync(jsonConfig, JSON.stringify(config, null, 2));
-      jsonData = config; // Update state memori global
-      res.code(200).send({ success: true });
+      return true;
+    });
+    jsonData = updatedConfig; // Update state memori global
+
+    if (found) {
+      return res.code(200).send({ success: true });
     }
     else {
-      res.code(404).send({ error: 'Akun belum terdaftar, silahkan simpan data presensi terlebih dahulu!' });
+      return res.code(404).send({ error: 'Akun belum terdaftar, silahkan simpan data presensi terlebih dahulu!' });
     }
   }
   catch (err) {
-    res.code(500).send({ error: err.message });
-  }
-  finally {
-    release();
+    return res.code(500).send({ error: err.message });
   }
 });
 
 // /api/force-office-checkin
 server.post('/api/force-office-checkin', async (req, res) => {
-  const release = await mtx.acquire();
   try {
-    const { nik, password } = req.body;
+    const { nik, password } = req.body || {};
     if (!nik || !password) {
       return res.code(400).send({ error: 'Data tidak lengkap' });
     }
@@ -429,9 +441,6 @@ server.post('/api/force-office-checkin', async (req, res) => {
   }
   catch (err) {
     res.code(500).send({ error: err.message });
-  }
-  finally {
-    release();
   }
 });
 
@@ -576,11 +585,11 @@ server.get('/ui', (req, res) => {
           <div class="form-row">
             <div class="form-group" style="margin-bottom: 0;">
               <label>Target Masuk (Pagi)</label>
-              <input type="time" id="targetPagi" value="07:58" min="00:00" max="11:59" required />
+              <input type="time" id="targetPagi" value="07:58" min="00:00" max="08:59" required />
             </div>
             <div class="form-group" style="margin-bottom: 0;">
               <label>Target Pulang (Sore)</label>
-              <input type="time" id="targetSore" value="23:58" min="12:00" max="23:59" required />
+              <input type="time" id="targetSore" value="23:58" min="17:00" max="23:59" required />
             </div>
             <div class="form-group form-group-full-sm" style="margin-bottom: 0;">
               <label>Tetap Absen Saat WFO</label>
@@ -662,7 +671,10 @@ server.get('/ui', (req, res) => {
 
         let osmMap, osmMarker;
 
+        let reverseGeocodeReqId = 0;
+
         async function setLocation(lat, lon, fetchAddress = true, updateInputs = true) {
+          const reqId = ++reverseGeocodeReqId;
           currentLat = parseFloat(lat);
           currentLon = parseFloat(lon);
 
@@ -684,7 +696,13 @@ server.get('/ui', (req, res) => {
             document.getElementById('searchBox').value = 'Mencari alamat...';
             try {
               const res = await fetch(\`/api/reverse-geocode?lat=\${currentLat}&lon=\${currentLon}\`);
+              if (reqId !== reverseGeocodeReqId) {
+                return;
+              }
               const data = await res.json();
+              if (reqId !== reverseGeocodeReqId) {
+                return;
+              }
               if (data.address) {
                 document.getElementById('searchBox').value = data.address;
               }
@@ -693,6 +711,9 @@ server.get('/ui', (req, res) => {
               }
             }
             catch (err) {
+              if (reqId !== reverseGeocodeReqId) {
+                return;
+              }
               document.getElementById('searchBox').value = 'Gagal memuat alamat dari Server';
             }
           }
@@ -765,7 +786,7 @@ server.get('/ui', (req, res) => {
             // Tambahkan currentLat dan currentLon ke URL param
             const res = await fetch(\`/api/search-address?q=\${encodeURIComponent(query)}&lat=\${currentLat}&lon=\${currentLon}\`);
             const data = await res.json();
-            if (data.lat && data.lon) {
+            if (data.lat != null && data.lon != null) {
               setLocation(data.lat, data.lon, false);
               document.getElementById('searchBox').value = data.address;
             }
@@ -780,21 +801,24 @@ server.get('/ui', (req, res) => {
         }
 
         window.onload = async function() {
+          const urlParams = new URLSearchParams(window.location.search);
+          const urlNik = urlParams.get('nik');
           const savedNik = localStorage.getItem('irk_saved_nik');
-          if (savedNik) {
-            document.getElementById('nik').value = savedNik;
-          }
-          else {
-            const urlParams = new URLSearchParams(window.location.search);
-            const urlNik = urlParams.get('nik');
-            if (urlNik) {
-              document.getElementById('nik').value = urlNik;
+          const savedPassword = localStorage.getItem('irk_saved_password');
+
+          if (urlNik) {
+            document.getElementById('nik').value = urlNik;
+            if (savedPassword && savedNik === urlNik) {
+              document.getElementById('password').value = savedPassword;
             }
           }
-
-          const savedPassword = localStorage.getItem('irk_saved_password');
-          if (savedPassword) {
-            document.getElementById('password').value = savedPassword;
+          else {
+            if (savedNik) {
+              document.getElementById('nik').value = savedNik;
+            }
+            if (savedPassword) {
+              document.getElementById('password').value = savedPassword;
+            }
           }
 
           checkPushStatus();
@@ -845,26 +869,54 @@ server.get('/ui', (req, res) => {
 
         document.getElementById('irkForm').addEventListener('submit', async (e) => {
           e.preventDefault();
-          localStorage.setItem('irk_saved_nik', document.getElementById('nik').value);
-          localStorage.setItem('irk_saved_password', document.getElementById('password').value);
-          const payload = {
-            nik: document.getElementById('nik').value,
-            password: document.getElementById('password').value,
-            targetPagi: document.getElementById('targetPagi').value,
-            targetSore: document.getElementById('targetSore').value,
-            latitude: document.getElementById('latitude').value,
-            longitude: document.getElementById('longitude').value,
-            absenWfo: document.getElementById('absenWfo').value
-          };
-          const response = await fetch('/api/account', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          const result = await response.json();
-          const mauNotif = confirm('🔔 Mau aktifkan Notifikasi untuk NIK ini?\\n\\n' + result.message);
-          if (mauNotif) {
-            requestNotifPermission();
+          const submitBtn = e.target.querySelector('button[type="submit"]');
+          const originalText = submitBtn ? submitBtn.innerText : '';
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.innerText = '⏳ Menyimpan ...';
+          }
+
+          try {
+            const nikVal = document.getElementById('nik').value;
+            const passVal = document.getElementById('password').value;
+            const payload = {
+              nik: nikVal,
+              password: passVal,
+              targetPagi: document.getElementById('targetPagi').value,
+              targetSore: document.getElementById('targetSore').value,
+              latitude: document.getElementById('latitude').value,
+              longitude: document.getElementById('longitude').value,
+              absenWfo: document.getElementById('absenWfo').value
+            };
+            const response = await fetch('/api/account', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            const result = await response.json();
+
+            if (response.ok && result.success) {
+              localStorage.setItem('irk_saved_nik', nikVal);
+              localStorage.setItem('irk_saved_password', passVal);
+              checkPushStatus();
+              const mauNotif = confirm('🔔 Mau aktifkan Notifikasi untuk NIK ini?\\n\\n' + (result.message || 'Data berhasil disimpan!'));
+              if (mauNotif) {
+                requestNotifPermission();
+              }
+            }
+            else {
+              alert('❌ Gagal menyimpan data:\\n\\n' + (result.error || result.message || 'Terjadi kesalahan.'));
+            }
+          }
+          catch (err) {
+            console.error('Gagal menyimpan akun:', err);
+            alert('❌ Gagal menghubungi server.');
+          }
+          finally {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.innerText = originalText;
+            }
           }
         });
 
@@ -987,10 +1039,23 @@ server.get('/ui', (req, res) => {
           }
         }
 
+        function escapeHtml(str) {
+          return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+        }
+
         async function fetchLogs() {
           try {
             const res = await fetch('/api/logs');
             const logs = await res.json();
+            if (!res.ok || !Array.isArray(logs)) {
+              return;
+            }
+
             const logBox = document.getElementById('logBox');
 
             if (logs.length === 0) {
@@ -1000,9 +1065,10 @@ server.get('/ui', (req, res) => {
 
             let htmlStr = '';
             logs.forEach(l => {
-              let msg = l.message.replace(/<@[0-9]+>/g, '[@DiscordUser]');
+              const msg = escapeHtml(String(l.message || '').replace(/<@[0-9]+>/g, '[@DiscordUser]'));
+              const timeStr = escapeHtml(l.time || '');
               htmlStr += '<div style="margin-bottom: 8px;">' +
-                '<span style="color: #5865F2;">[' + l.time + ']</span> ' +
+                '<span style="color: #5865F2;">[' + timeStr + ']</span> ' +
                 '<span style="color: #dcddde;">' + msg + '</span>' +
                 '</div>';
             });
@@ -1017,10 +1083,6 @@ server.get('/ui', (req, res) => {
             console.error('Gagal load log:', err);
           }
         }
-
-        window.addEventListener('DOMContentLoaded', async () => {
-          checkPushStatus();
-        });
 
         async function forceOfficeCheckin() {
           const nik = document.getElementById('nik').value;
@@ -1102,9 +1164,11 @@ client.on('message', async message => {
 
       // Change Bot Logging
       if (message.content.startsWith('log')) {
-        jsonData.logging = !jsonData.logging;
+        const { config } = await updateConfig(cfg => {
+          cfg.logging = !cfg.logging;
+        });
+        jsonData = config;
         await message.channel.send(`Logging :: ${jsonData.logging}`);
-        fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
       }
 
       // Change Bot Discriminator
@@ -1149,28 +1213,21 @@ client.on('message', async message => {
 
       // Add Emoji List For Ping
       else if (message.content.startsWith('ping ')) {
-        const release = await mtx.acquire();
-
-        try {
-          jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
-
-          const emojiToAdd = message.content.slice(5).trim().split(' ');
+        const emojiToAdd = message.content.slice(5).trim().split(' ').filter(Boolean);
+        const { config } = await updateConfig(cfg => {
+          if (!Array.isArray(cfg.ping)) {
+            cfg.ping = [];
+          }
           for (const emoji of emojiToAdd) {
-            if (!emojiPing.includes(emoji)) {
-              emojiPing.push(emoji);
+            if (!cfg.ping.includes(emoji)) {
+              cfg.ping.push(emoji);
             }
           }
+          emojiPing.splice(0, emojiPing.length, ...cfg.ping);
+        });
+        jsonData = config;
 
-          jsonData.ping = emojiPing;
-
-          fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
-          jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
-
-          await message.channel.send(`Totals :: ${emojiPing.join('')}`);
-        }
-        finally {
-          release();
-        }
+        await message.channel.send(`Totals :: ${emojiPing.join('')}`);
       }
 
       // Upload A Files
@@ -1297,7 +1354,7 @@ client.on('message', async message => {
 
         const msgData = message.content.slice(4).trim().split(' ').filter(d => d);
         if (msgData.length === 1 && msgData[0].toLowerCase() === 'clear') {
-          fs.writeFileSync('irk-logs.json', '[]');
+          await clearLogs();
           await message.channel.send(`<@${message.author.id}> Logs IRK berhasil di-clear!`);
         }
         else {

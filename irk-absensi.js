@@ -8,6 +8,8 @@ const webpush = require('web-push');
 
 const { Mutex } = require('async-mutex');
 
+const { readConfigSync, readConfig, updateConfig } = require('./config-store');
+
 /**
  *
  * KOCAK .. BALIKAN HTTP STATUS CODE SELALU 200
@@ -23,12 +25,11 @@ const REFRESH_PASSWORD = "123qweASD!@#";
 let isPresensiRunning = false;
 let isCleanupRunning = false;
 
-const mtx = new Mutex();
+const logMtx = new Mutex();
 
 // --
 
-const jsonConfig = 'config.json';
-let jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+let jsonData = readConfigSync();
 
 const logFile = 'irk-logs.json';
 if (!fs.existsSync(logFile)) {
@@ -50,13 +51,17 @@ const defaultHeader = {
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 const isValidTime = (val) => {
+  if (typeof val !== 'string') {
+    return false;
+  }
+
   if (!val.includes(':')) {
-    if (val.includes('.')) {
+    if (val.includes('.') || !/^\d{1,2}$/.test(val)) {
       return false;
     }
 
     const num = parseFloat(val);
-    return typeof val === 'string' && !isNaN(num) && num >= 0 && num < 24;
+    return !isNaN(num) && num >= 0 && num < 24;
   }
 
   const regex = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -66,6 +71,55 @@ const isValidTime = (val) => {
 const toMinutes = (timeStr) => {
   const [hours, minutes] = timeStr.split(':').map(Number);
   return hours * 60 + (minutes || 0);
+}
+
+/**
+ * Parses truthy WFO flag strings/booleans/numbers uniformly.
+ */
+function parseAbsenWfo(val) {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0 || val == null) return false;
+  const normalized = String(val).trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
+/**
+ * Validates and normalizes target arrival (< 09:00) and departure (>= 17:00) times.
+ */
+function validateTargetTimes(jamPagi, jamSore) {
+  const maxPagi = toMinutes('09:00');
+  const minSore = toMinutes('16:59');
+
+  let normalizedPagi = null;
+  let normalizedSore = null;
+
+  if (jamPagi) {
+    if (!isValidTime(jamPagi)) {
+      return { ok: false, error: `[PAGI] Format 'hh24:mm' (Pakai : Titik 2) Tidak Valid` };
+    }
+
+    const pagiMins = toMinutes(jamPagi);
+    if (pagiMins >= maxPagi) {
+      return { ok: false, error: `[PAGI] Waktu Berada Di Rentang Waktu Yang Salah / Telat Masuk (Maksimal 08:59)` };
+    }
+
+    normalizedPagi = jamPagi.includes(':') ? jamPagi : `${jamPagi.toString().padStart(2, '0')}:00`;
+  }
+
+  if (jamSore) {
+    if (!isValidTime(jamSore)) {
+      return { ok: false, error: `[SORE] Format 'hh24:mm' Tidak Valid` };
+    }
+
+    const soreMins = toMinutes(jamSore);
+    if (soreMins <= minSore) {
+      return { ok: false, error: `[SORE] Waktu Berada Di Rentang Waktu Yang Salah / Pulang Lebih Awal (Minimal 17:00)` };
+    }
+
+    normalizedSore = jamSore.includes(':') ? jamSore : `${jamSore.toString().padStart(2, '0')}:00`;
+  }
+
+  return { ok: true, jamPagi: normalizedPagi, jamSore: normalizedSore };
 }
 
 // -- --
@@ -161,7 +215,7 @@ function getFormattedDate(date) {
 
 async function writeLogToFile(logMsg, userNik = null) {
 
-  const release = await mtx.acquire();
+  const release = await logMtx.acquire();
 
   try {
     let logs = [];
@@ -183,6 +237,19 @@ async function writeLogToFile(logMsg, userNik = null) {
   }
   catch (err) {
     console.error('Gagal menulis log ke file:', err);
+  }
+  finally {
+    release();
+  }
+}
+
+/**
+ * Clears the log file safely under the log mutex.
+ */
+async function clearLogs() {
+  const release = await logMtx.acquire();
+  try {
+    fs.writeFileSync(logFile, '[]');
   }
   finally {
     release();
@@ -515,29 +582,34 @@ async function presensipost(userNik, cookies, lat = null, lon = null) {
 async function sendNotif(msg, userNik = null) {
   console.log(`[Push Notification] Sending Notif :: ${msg}`);
 
-  let isConfigChanged = false;
-  let vapid = jsonData.vapid || jsonData.irk?.vapid;
-  const botEmail = jsonData.botEmail || jsonData.irk?.botEmail || 'noreply@fansub.id';
+  const config = await readConfig();
+  let vapid = config.vapid || config.irk?.vapid;
+  const botEmail = config.botEmail || config.irk?.botEmail || 'noreply@fansub.id';
 
   if (!vapid) {
-    vapid = webpush.generateVAPIDKeys();
-    jsonData.vapid = vapid;
-    const release = await mtx.acquire();
+    const generatedVapid = webpush.generateVAPIDKeys();
     try {
-      let config = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
-      config.vapid = vapid;
-      fs.writeFileSync(jsonConfig, JSON.stringify(config, null, 2));
+      const { config: updatedConfig } = await updateConfig(cfg => {
+        if (!cfg.vapid) {
+          cfg.vapid = generatedVapid;
+          vapid = generatedVapid;
+          return true;
+        }
+        vapid = cfg.vapid;
+        return false;
+      });
+      jsonData = updatedConfig;
       console.log('[🔑 VAPID Keys] Kunci VAPID baru berhasil di-generate dan disimpan ke config.json!');
     }
     catch (e) {
       console.error('Gagal simpan VAPID keys:', e.message);
-    }
-    finally {
-      release();
+      vapid = generatedVapid;
     }
   }
 
-  for (const accountData of jsonData.irk.accounts) {
+  const expiredEndpoints = new Map();
+
+  for (const accountData of (config.irk?.accounts || [])) {
     try {
       if (userNik) {
         if (accountData.nik !== userNik) {
@@ -572,8 +644,7 @@ async function sendNotif(msg, userNik = null) {
 
       if (isExpiredOrInvalid) {
         console.log(`[Push Notification] Subscription untuk NIK ${accountData.nik} sudah expired/unsubscribed (${statusCode || e.message}). Menghapus token notification...`);
-        delete accountData.pushSubscription;
-        isConfigChanged = true;
+        expiredEndpoints.set(accountData.nik, accountData.pushSubscription?.endpoint);
       }
       else {
         console.log(`[Push Notification] Gagal mengirim Notif ke ${accountData.nik}:`, e.message);
@@ -581,27 +652,26 @@ async function sendNotif(msg, userNik = null) {
     }
   }
 
-  if (isConfigChanged) {
-    const release = await mtx.acquire();
+  if (expiredEndpoints.size > 0) {
     try {
-      let config = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
-      for (const acc of jsonData.irk.accounts) {
-        if (!acc.pushSubscription) {
-          const idx = config.irk.accounts.findIndex(a => a.nik === acc.nik);
-          if (idx !== -1) {
-            delete config.irk.accounts[idx].pushSubscription;
+      const { config: updatedConfig } = await updateConfig(cfg => {
+        let changed = false;
+        for (const acc of (cfg.irk?.accounts || [])) {
+          if (
+            expiredEndpoints.has(acc.nik) &&
+            acc.pushSubscription?.endpoint === expiredEndpoints.get(acc.nik)
+          ) {
+            delete acc.pushSubscription;
+            changed = true;
           }
         }
-      }
-      fs.writeFileSync(jsonConfig, JSON.stringify(config, null, 2));
-      jsonData = config;
+        return changed;
+      });
+      jsonData = updatedConfig;
       console.log('[🧹 Push Notification] Token push subscription yang expired berhasil dibersihkan dari config.json!');
     }
     catch (err) {
       console.error('Gagal meng-update config.json setelah menghapus pushSubscription expired:', err);
-    }
-    finally {
-      release();
     }
   }
 }
@@ -648,21 +718,29 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
 
       let logMsg = `<@${discordId}> ${maskedNik} :: [LOGIN] ${errMsg}`;
 
-      const idx = jsonData.irk.accounts.findIndex(d => d.nik === userNik);
-      if (idx >= 0) {
-        if (!jsonData.irk.accounts[idx].error_count) {
-          jsonData.irk.accounts[idx].error_count = 0;
+      const { config: updatedConfig, result: errCount } = await updateConfig(cfg => {
+        const idx = (cfg.irk?.accounts || []).findIndex(d => d.nik === userNik);
+        if (idx < 0) {
+          return false;
         }
+        if (!cfg.irk.accounts[idx].error_count) {
+          cfg.irk.accounts[idx].error_count = 0;
+        }
+        cfg.irk.accounts[idx].error_count++;
+        if (cfg.irk.accounts[idx].error_count >= 2) {
+          cfg.irk.accounts[idx].inactive = true;
+        }
+        return cfg.irk.accounts[idx].error_count;
+      });
+      jsonData = updatedConfig;
 
-        jsonData.irk.accounts[idx].error_count++;
-        if (jsonData.irk.accounts[idx].error_count >= 2) {
-          jsonData.irk.accounts[idx].inactive = true;
-          logMsg += ` (Akun akan tidak akan presensi otomatis sampai diset ulang manual)`;
+      if (typeof errCount === 'number') {
+        if (errCount >= 2) {
+          logMsg += ` (Akun tidak akan presensi otomatis sampai diset ulang manual)`;
         }
+        logMsg += ` {Percobaan ke-${errCount}}`;
       }
 
-      fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
-      logMsg += ` {Percobaan ke-${jsonData.irk.accounts[idx].error_count}}`;
       await logger(logMsg);
 
       return false;
@@ -695,12 +773,14 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
       return false;
     }
 
-    if (!absenWfo && !forceRun && _tempResponseData.data.length <= 0) {
+    const wfhDataList = Array.isArray(_tempResponseData.data) ? _tempResponseData.data : [];
+
+    if (!absenWfo && !forceRun && wfhDataList.length <= 0) {
       await logger(`<@${discordId}> ${maskedNik} :: [PRESENSIWFH] Skip, Kosong - Tidak Punya Jadwal WFH ~`);
       return true;
     }
 
-    const tanggal_wfh = _tempResponseData.data[0].tanggal_wfh;
+    const tanggal_wfh = Array.isArray(wfhDataList[0]?.tanggal_wfh) ? wfhDataList[0].tanggal_wfh : [];
     const current_yyyyMMdd_dashHyphens = getFormattedDate(current_date);
     const isTargetWfhToday = tanggal_wfh.includes(current_yyyyMMdd_dashHyphens);
 
@@ -752,8 +832,8 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
       }
     }
 
-    const wfoOrForceRun = absenWfo || forceRun;
-    const presensipostResponse = await presensipost(userNik, cookies, wfoOrForceRun ? null : lat, wfoOrForceRun ? null : lon);
+    const isWfoCheckin = forceRun || !isTargetWfhToday;
+    const presensipostResponse = await presensipost(userNik, cookies, isWfoCheckin ? null : lat, isWfoCheckin ? null : lon);
     _tempResponseData = await presensipostResponse.json();
     if (!presensipostResponse.ok || _tempResponseData.statuscode < 200 || _tempResponseData.statuscode > 299 || _tempResponseData.status === 0) {
       const errMsg = _tempResponseData.message || _tempResponseData.result || 'Terjadi Kesalahan ~';
@@ -782,7 +862,7 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
     // const absenMasukLokasi = riwayatAbsen.location_in?.join(', ') || '??, ??';
     // const absenKeluarLokasi = riwayatAbsen.location_out?.join(', ') || '??, ??';
     await logger(`
-      <@${discordId}> ${maskedNik} :: ${dayName} (${forceRun ? 'WFO' : 'WFH'})
+      <@${discordId}> ${maskedNik} :: ${dayName} (${isWfoCheckin ? 'WFO' : 'WFH'})
       [BERANGKAT] ${jamMasuk} => ${absenMasukJam}
       [PULANG] ${jamKeluar} => ${absenKeluarJam}
     `.split('\n').map(line => line.trim()).filter(line => line).join('\n'));
@@ -796,148 +876,154 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
   return false;
 }
 
-async function addEditIrk(discordId, msgData) {
-  const release = await mtx.acquire();
+async function addEditIrk(discordId, msgData, returnObject = false) {
+  const reply = (success, message) => (returnObject ? { success, message } : message);
+  const prefix = discordId ? `<@${discordId}> ` : '';
 
-  try {
-    jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+  let userNik = null;
+  let userPassword = null;
+  let jamPagi = null;
+  let jamSore = null;
+  let lat = null;
+  let lon = null;
+  let absenWfo = null;
 
-    let userNik = null;
-    let userPassword = null;
-    let jamPagi = null;
-    let jamSore = null;
-    let lat = null;
-    let lon = null;
-    let absenWfo = null;
+  let hasTargetTime = false;
+  let hasCoords = false;
+  let hasAbsenWfo = false;
 
-    if (msgData.length === 2 || msgData.length === 4 || msgData.length === 5 || msgData.length === 6 || msgData.length === 7) {
-      userNik = msgData[0];
-      userPassword = msgData[1];
+  if (Array.isArray(msgData) && (msgData.length === 2 || msgData.length === 4 || msgData.length === 5 || msgData.length === 6 || msgData.length === 7)) {
+    userNik = msgData[0];
+    userPassword = msgData[1];
 
-      if (msgData.length >= 4) {
-        jamPagi = msgData[2];
-        jamSore = msgData[3];
-      }
-
-      if (msgData.length === 5) {
-        const coord = extractCoords(osmUrl);
-        if (!coord.success) {
-          return `<@${discordId}> ${userNik} :: [MAPS] ${coord.message}`;
-        }
-
-        lat = coord.lat;
-        lon = coord.lon;
-      }
-      else if (msgData.length >= 6) {
-        lat = msgData[4];
-        lon = msgData[5];
-      }
-
-      if (msgData.length >= 7) {
-        absenWfo = msgData[6] === '1' || msgData[6].toLowerCase() === 'true' ? true : false;
-      }
-    }
-    else if (discordId) {
-      return `
-        -----
-        ❗ Format Yang Dibutuhkan 2/4/5/6/7 Data (Depannya Harus Tag Saya) <@306076547616473089>
-        -----
-        'userNik<SPASI>password'
-        => 1234567890 MyPass123$%^
-        -----
-        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore'
-        => 1234567890 MyPass123$%^ 7 19
-        -----
-        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>urlOsm'
-        => 1234567890 MyPass123$%^ 7 19 https://www.openstreetmap.org/#map=5/-72.4522217/0.9438507
-        -----
-        Silahkan Ambil Lat(Y) Lon(X) Dari https://www.openstreetmap.org/#map=ZOOM/LATITUDE/LONGITUDE
-        -----
-        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX'
-        => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507
-        -----
-        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
-        => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 true
-        -----
-        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
-        => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 1
-        -----
-      `.split('\n').map(line => line.trim()).filter(line => line).join('\n');
-    }
-    else {
-      return '❗ Format Salah / Data Tidak Lengkap!';
+    if (!userNik || !userPassword) {
+      return reply(false, '❗ NIK dan Password wajib diisi!');
     }
 
-    let alamat = null;
-    if (lat || lon) {
-      alamat = await cekAlamatReal(lat, lon);
-      if (!alamat.success) {
-        return `<@${discordId}> ${userNik} :: [KOORDINAT] Alamat Tidak Tersedia, Silahkan Ambil Lat(Y) Lon(X) Dari URL OpenStreetMap / AwsLocation`;
-      }
+    if (msgData.length >= 4) {
+      jamPagi = msgData[2];
+      jamSore = msgData[3];
+      hasTargetTime = Boolean(jamPagi || jamSore);
     }
 
-    const loginResponse = await login(userNik, userPassword);
-    _tempResponseData = await loginResponse.json();
-    if (!loginResponse.ok || _tempResponseData.statuscode < 200 || _tempResponseData.statuscode > 299 || _tempResponseData.status === 0) {
-      const errMsg = _tempResponseData.message || _tempResponseData.result || 'Terjadi Kesalahan ~';
-      return `<@${discordId}> ${userNik} :: [LOGIN] ${errMsg}`;
+    if (msgData.length === 5) {
+      const coord = extractCoords(msgData[4]);
+      if (!coord.success) {
+        return reply(false, `${prefix}${userNik} :: [MAPS] ${coord.message}`);
+      }
+
+      lat = coord.lat;
+      lon = coord.lon;
+      hasCoords = true;
+    }
+    else if (msgData.length >= 6) {
+      lat = msgData[4];
+      lon = msgData[5];
+      const latProvided = lat != null && String(lat).trim() !== '';
+      const lonProvided = lon != null && String(lon).trim() !== '';
+      hasCoords = latProvided || lonProvided;
     }
 
-    const maxPagi = toMinutes('09:00');
-    const minSore = toMinutes('16:59');
-
-    if (jamPagi) {
-      if (!isValidTime(jamPagi)) {
-        return `<@${discordId}> ${userNik} :: [PAGI] Format 'hh24:mm' (Pakai : Titik 2) Tidak Valid`;
-      }
-
-      const minPagi = toMinutes(jamPagi);
-      if (minPagi >= maxPagi && minPagi <= minSore) {
-        return `<@${discordId}> ${userNik} :: [PAGI] Waktu Berada Di Rentang Waktu Yang Salah / Telat Masuk`;
-      }
-
-      if (!jamPagi.includes(':')) {
-        jamPagi = `${jamPagi.toString().padStart(2, '0')}:00`;
-      }
+    if (msgData.length >= 7 && msgData[6] !== undefined && msgData[6] !== null && msgData[6] !== '') {
+      absenWfo = parseAbsenWfo(msgData[6]);
+      hasAbsenWfo = true;
     }
-    else {
-      jamPagi = null;
+  }
+  else if (discordId) {
+    return reply(false, `
+      -----
+      ❗ Format Yang Dibutuhkan 2/4/5/6/7 Data (Depannya Harus Tag Saya) <@306076547616473089>
+      -----
+      'userNik<SPASI>password'
+      => 1234567890 MyPass123$%^
+      -----
+      'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore'
+      => 1234567890 MyPass123$%^ 7 19
+      -----
+      'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>urlOsm'
+      => 1234567890 MyPass123$%^ 7 19 https://www.openstreetmap.org/#map=5/-72.4522217/0.9438507
+      -----
+      Silahkan Ambil Lat(Y) Lon(X) Dari https://www.openstreetmap.org/#map=ZOOM/LATITUDE/LONGITUDE
+      -----
+      'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX'
+      => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507
+      -----
+      'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
+      => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 true
+      -----
+      'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
+      => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 1
+      -----
+    `.split('\n').map(line => line.trim()).filter(line => line).join('\n'));
+  }
+  else {
+    return reply(false, '❗ Format Salah / Data Tidak Lengkap!');
+  }
+
+  if (hasTargetTime) {
+    const timeCheck = validateTargetTimes(jamPagi, jamSore);
+    if (!timeCheck.ok) {
+      return reply(false, `${prefix}${userNik} :: ${timeCheck.error}`);
+    }
+    jamPagi = timeCheck.jamPagi;
+    jamSore = timeCheck.jamSore;
+  }
+
+  let alamat = null;
+  if (hasCoords) {
+    if (
+      lat == null ||
+      lon == null ||
+      String(lat).trim() === '' ||
+      String(lon).trim() === '' ||
+      isNaN(parseFloat(lat)) ||
+      isNaN(parseFloat(lon))
+    ) {
+      return reply(false, `${prefix}${userNik} :: [KOORDINAT] Nilai Latitude / Longitude tidak valid!`);
     }
 
-    if (jamSore) {
-      if (!isValidTime(jamSore)) {
-        return `<@${discordId}> ${userNik} :: [SORE] Format 'hh24:mm' Tidak Valid`;
-      }
-
-      const minSore = toMinutes(jamSore);
-      if (minSore >= maxPagi && minSore <= minSore) {
-        return `<@${discordId}> ${userNik} :: [SORE] Waktu Berada Di Rentang Waktu Yang Salah / Pulang Lebih Awal`;
-      }
-
-      if (!jamSore.includes(':')) {
-        jamSore = `${jamSore.toString().padStart(2, '0')}:00`;
-      }
+    lat = String(lat).trim();
+    lon = String(lon).trim();
+    alamat = await cekAlamatReal(lat, lon);
+    if (!alamat.success) {
+      return reply(false, `${prefix}${userNik} :: [KOORDINAT] Alamat Tidak Tersedia, Silahkan Ambil Lat(Y) Lon(X) Dari URL OpenStreetMap / AwsLocation`);
     }
-    else {
-      jamSore = null;
-    }
+  }
 
-    const idx = jsonData.irk.accounts.findIndex(d => d.nik === userNik);
+  const loginResponse = await login(userNik, userPassword);
+  const _tempResponseData = await loginResponse.json();
+  if (!loginResponse.ok || _tempResponseData.statuscode < 200 || _tempResponseData.statuscode > 299 || _tempResponseData.status === 0) {
+    const errMsg = _tempResponseData.message || _tempResponseData.result || 'Terjadi Kesalahan ~';
+    return reply(false, `${prefix}${userNik} :: [LOGIN] ${errMsg}`);
+  }
+
+  const { config: updatedConfig, result: savedAcc } = await updateConfig(cfg => {
+    if (!cfg.irk) cfg.irk = {};
+    if (!Array.isArray(cfg.irk.accounts)) cfg.irk.accounts = [];
+
+    const idx = cfg.irk.accounts.findIndex(d => d.nik === userNik);
     if (idx >= 0) {
       if (discordId) {
-        jsonData.irk.accounts[idx].authorId = discordId;
+        cfg.irk.accounts[idx].authorId = discordId;
       }
-      jsonData.irk.accounts[idx].password = userPassword;
-      jsonData.irk.accounts[idx].targetPagi = jamPagi;
-      jsonData.irk.accounts[idx].targetSore = jamSore;
-      jsonData.irk.accounts[idx].latitude = lat;
-      jsonData.irk.accounts[idx].longitude = lon;
-      jsonData.irk.accounts[idx].inactive = false;
-      jsonData.irk.accounts[idx].error_count = 0;
-      jsonData.irk.accounts[idx].absenWfo = absenWfo;
+      cfg.irk.accounts[idx].password = userPassword;
+      if (hasTargetTime) {
+        cfg.irk.accounts[idx].targetPagi = jamPagi;
+        cfg.irk.accounts[idx].targetSore = jamSore;
+      }
+      if (hasCoords) {
+        cfg.irk.accounts[idx].latitude = lat;
+        cfg.irk.accounts[idx].longitude = lon;
+      }
+      cfg.irk.accounts[idx].inactive = false;
+      cfg.irk.accounts[idx].error_count = 0;
+      if (hasAbsenWfo) {
+        cfg.irk.accounts[idx].absenWfo = absenWfo;
+      }
+      return cfg.irk.accounts[idx];
     }
     else {
-      jsonData.irk.accounts.push({
+      const newAcc = {
         authorId: discordId,
         nik: userNik,
         password: userPassword,
@@ -947,26 +1033,29 @@ async function addEditIrk(discordId, msgData) {
         longitude: lon,
         inactive: false,
         error_count: 0,
-        absenWfo: absenWfo
-      });
+        absenWfo: Boolean(absenWfo)
+      };
+      cfg.irk.accounts.push(newAcc);
+      return newAcc;
     }
+  });
+  jsonData = updatedConfig;
 
-    fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
-    jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+  const summaryLines = [
+    `${prefix}${userNik}`,
+    `(Target Pagi = ${savedAcc.targetPagi ?? '-'}, Sore = ${savedAcc.targetSore ?? '-'} +:30/)`,
+    `Absen WFO Juga = ${savedAcc.absenWfo ? 'Ya' : 'Tidak'}`,
+    `[Lat (Y) = ${savedAcc.latitude ?? '-'}, Lon (X) = ${savedAcc.longitude ?? '-'}]`
+  ];
+  if (alamat) {
+    if (Array.isArray(alamat.mapLinks) && alamat.mapLinks.length > 0) {
+      summaryLines.push(alamat.mapLinks.join('\n'));
+    }
+    summaryLines.push(`OSM :: ${alamat.openStreetMap}`);
+    summaryLines.push(`AWS :: ${alamat.awsLocation}`);
+  }
 
-    return `
-      <@${discordId}> ${userNik}
-      (Target Pagi = ${jamPagi}, Sore = ${jamSore} +:30/)
-      Absen WFO Juga = ${absenWfo ? 'Ya' : 'Tidak'}
-      [Lat (Y) = ${lat}, Lon (X) = ${lon}]
-      ${alamat.mapLinks.join('\n')}
-      OSM :: ${alamat.openStreetMap}
-      AWS :: ${alamat.awsLocation}
-    `.split('\n').map(line => line.trim()).filter(line => line).join('\n');
-  }
-  finally {
-    release();
-  }
+  return reply(true, summaryLines.join('\n'));
 }
 
 async function refreshPassword(discordId, userNik, userPassword, discordClient = null) {
@@ -1148,7 +1237,7 @@ async function processAccount(credential, current_date, discordClient, current_y
   if (forceRun || isNeedRunBerangkat || isNeedRunPulang || checkOnly) {
     let res = false;
 
-    if (dayName === 'Sabtu' || dayName === 'Minggu') {
+    if (!forceRun && (dayName === 'Sabtu' || dayName === 'Minggu')) {
       res = true;
     }
     else {
@@ -1167,20 +1256,34 @@ async function processAccount(credential, current_date, discordClient, current_y
     }
 
     if (res) {
-      if (isNeedRunBerangkat) {
-        credential.berangkat = new Date().toISOString();
-      }
-      else if (isNeedRunPulang) {
-        credential.pulang = new Date().toISOString();
-      }
+      if (isNeedRunBerangkat || isNeedRunPulang) {
+        const nowIso = new Date().toISOString();
+        if (isNeedRunBerangkat) {
+          credential.berangkat = nowIso;
+        }
+        else if (isNeedRunPulang) {
+          credential.pulang = nowIso;
+        }
 
-      const release = await mtx.acquire();
-      try {
-        fs.writeFileSync(jsonConfig, JSON.stringify(jsonData, null, 2));
-      } catch (err) {
-        console.error(`Gagal save config untuk NIK ${credential.nik}:`, err);
-      } finally {
-        release();
+        try {
+          const { config: updatedConfig } = await updateConfig(cfg => {
+            const acc = (cfg.irk?.accounts || []).find(a => a.nik === credential.nik);
+            if (!acc) {
+              return false;
+            }
+            if (isNeedRunBerangkat) {
+              acc.berangkat = nowIso;
+            }
+            else if (isNeedRunPulang) {
+              acc.pulang = nowIso;
+            }
+            return true;
+          });
+          jsonData = updatedConfig;
+        }
+        catch (err) {
+          console.error(`Gagal save config untuk NIK ${credential.nik}:`, err);
+        }
       }
     }
 
@@ -1292,11 +1395,23 @@ async function runCronJobSchedulerCleanUp(nowJakarta, discordClient = null) {
 }
 
 async function forceOfficeCheckin(userNik, userPassword, discordClient = null) {
+  const config = await readConfig();
+  jsonData = config;
   const current_date = getCurrentJakartaDate();
   const currentMins = current_date.getHours() * 60 + current_date.getMinutes();
   const current_yyyyMMdd_dashHyphens = getFormattedDate(current_date);
   const dayName = current_date.toLocaleString('id-ID', { weekday: 'long' });
-  const credential = jsonData.irk.accounts.find(acc => acc.nik === userNik && acc.password === userPassword);
+  const credential = (config.irk?.accounts || []).find(acc => {
+    if (typeof acc.nik !== 'string' || typeof acc.password !== 'string') {
+      return false;
+    }
+    if (acc.nik !== String(userNik)) {
+      return false;
+    }
+    const storedPass = Buffer.from(acc.password, 'utf8');
+    const inputPass = Buffer.from(String(userPassword), 'utf8');
+    return storedPass.length === inputPass.length && crypto.timingSafeEqual(storedPass, inputPass);
+  });
   if (!credential || credential?.inactive) {
     throw new Error(`Username / Password salah atau tidak aktif!!`);
   }
@@ -1330,7 +1445,7 @@ function startCron(discordClient = null) {
 
     try {
       isPresensiRunning = true;
-      jsonData = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+      jsonData = await readConfig();
       const current_date = getCurrentJakartaDate();
       await runCronJobSchedulerIrk(current_date, discordClient);
     }
@@ -1365,7 +1480,7 @@ function startCron(discordClient = null) {
   });
 
   cron.schedule('0 0 * * *', async () => {
-    const release = await mtx.acquire();
+    const release = await logMtx.acquire();
     try {
       if (fs.existsSync(logFile)) {
         const fileData = fs.readFileSync(logFile, { encoding: 'utf8' });
@@ -1395,5 +1510,11 @@ module.exports = {
   addEditIrk,
   startCron,
   infoCoordAddr,
-  forceOfficeCheckin
+  forceOfficeCheckin,
+  clearLogs,
+  isValidTime,
+  toMinutes,
+  extractCoords,
+  parseAbsenWfo,
+  validateTargetTimes
 }
