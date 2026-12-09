@@ -211,6 +211,52 @@ server.post('/api/account', async (req, res) => {
   }
 });
 
+// Endpoint untuk memuat data akun ke form (jika NIK & password benar)
+server.post('/api/account/load', async (req, res) => {
+  try {
+    const { nik, password } = req.body || {};
+    if (!nik || !password) {
+      return res.code(400).send({ success: false, error: 'NIK dan password wajib diisi' });
+    }
+
+    const config = JSON.parse(fs.readFileSync(jsonConfig, { encoding: 'utf8' }));
+    const account = (config.irk?.accounts || []).find(a => {
+      if (typeof a.nik !== 'string' || typeof a.password !== 'string') {
+        return false;
+      }
+      if (a.nik !== String(nik)) {
+        return false;
+      }
+      const storedPass = Buffer.from(a.password, 'utf8');
+      const inputPass = Buffer.from(String(password), 'utf8');
+      return storedPass.length === inputPass.length && crypto.timingSafeEqual(storedPass, inputPass);
+    });
+
+    if (!account) {
+      return res.code(401).send({ success: false, error: 'NIK atau password salah' });
+    }
+
+    const absenWfo = account.absenWfo === true ||
+      account.absenWfo === 1 ||
+      String(account.absenWfo).toLowerCase() === 'true' ||
+      String(account.absenWfo) === '1';
+
+    return res.code(200).send({
+      success: true,
+      data: {
+        targetPagi: account.targetPagi ?? null,
+        targetSore: account.targetSore ?? null,
+        latitude: account.latitude ?? null,
+        longitude: account.longitude ?? null,
+        absenWfo
+      }
+    });
+  }
+  catch (err) {
+    return res.code(500).send({ success: false, error: err.message });
+  }
+});
+
 // Proxy Endpoint: Pencarian Nama Jalan ke Koordinat (AWS Location)
 server.get('/api/search-address', async (req, res) => {
   const { q: query, lat, lon } = req.query;
@@ -733,9 +779,7 @@ server.get('/ui', (req, res) => {
           btn.innerText = '🔍 Cari';
         }
 
-        window.onload = function() {
-          setLocation(currentLat, currentLon);
-
+        window.onload = async function() {
           const savedNik = localStorage.getItem('irk_saved_nik');
           if (savedNik) {
             document.getElementById('nik').value = savedNik;
@@ -755,6 +799,48 @@ server.get('/ui', (req, res) => {
 
           checkPushStatus();
           document.getElementById('nik').addEventListener('input', checkPushStatus);
+
+          let isAccountLocationLoaded = false;
+          const currentNik = document.getElementById('nik').value;
+          const currentPassword = document.getElementById('password').value;
+
+          if (currentNik && currentPassword) {
+            try {
+              const res = await fetch('/api/account/load', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ nik: currentNik, password: currentPassword })
+              });
+              const result = await res.json();
+
+              if (res.ok && result.success && result.data) {
+                if (result.data.targetPagi) {
+                  document.getElementById('targetPagi').value = result.data.targetPagi;
+                }
+                if (result.data.targetSore) {
+                  document.getElementById('targetSore').value = result.data.targetSore;
+                }
+                document.getElementById('absenWfo').value = result.data.absenWfo ? '1' : '0';
+
+                if (
+                  result.data.latitude != null &&
+                  result.data.longitude != null &&
+                  !isNaN(parseFloat(result.data.latitude)) &&
+                  !isNaN(parseFloat(result.data.longitude))
+                ) {
+                  setLocation(result.data.latitude, result.data.longitude);
+                  isAccountLocationLoaded = true;
+                }
+              }
+            }
+            catch (err) {
+              console.error('Gagal memuat data akun:', err);
+            }
+          }
+
+          if (!isAccountLocationLoaded) {
+            setLocation(currentLat, currentLon);
+          }
         };
 
         document.getElementById('irkForm').addEventListener('submit', async (e) => {

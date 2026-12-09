@@ -833,14 +833,14 @@ async function addEditIrk(discordId, msgData) {
         lon = msgData[5];
       }
 
-      if (msgData.length === 7) {
+      if (msgData.length >= 7) {
         absenWfo = msgData[6] === '1' || msgData[6].toLowerCase() === 'true' ? true : false;
       }
     }
     else if (discordId) {
       return `
         -----
-        ❗ Format Yang Dibutuhkan 2/4/5/6 Data (Depannya Harus Tag Saya) <@306076547616473089>
+        ❗ Format Yang Dibutuhkan 2/4/5/6/7 Data (Depannya Harus Tag Saya) <@306076547616473089>
         -----
         'userNik<SPASI>password'
         => 1234567890 MyPass123$%^
@@ -851,10 +851,16 @@ async function addEditIrk(discordId, msgData) {
         'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>urlOsm'
         => 1234567890 MyPass123$%^ 7 19 https://www.openstreetmap.org/#map=5/-72.4522217/0.9438507
         -----
+        Silahkan Ambil Lat(Y) Lon(X) Dari https://www.openstreetmap.org/#map=ZOOM/LATITUDE/LONGITUDE
+        -----
         'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX'
         => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507
         -----
-        Silahkan Ambil Lat(Y) Lon(X) Dari https://www.openstreetmap.org/#map=ZOOM/LATITUDE/LONGITUDE
+        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
+        => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 true
+        -----
+        'userNik<SPASI>password<SPASI>jamMenitPagi<SPASI>jamMenitSore<SPASI>LatitudeY<SPASI>LongitudeX<SPASI>absenHariWfo'
+        => 1234567890 MyPass123$%^ 7 19 -72.4522217 -0.9438507 1
         -----
       `.split('\n').map(line => line.trim()).filter(line => line).join('\n');
     }
