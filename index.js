@@ -10,6 +10,7 @@ const webpush = require('web-push');
 
 const { addEditIrk, startCron, infoCoordAddr, forceOfficeCheckin, clearLogs } = require('./irk-absensi');
 const { readConfigSync, writeConfigAtomicSync, readConfig, updateConfig } = require('./config-store');
+const { NON_MOBILE_REDIRECT_URL, isAllowedMobileClient } = require('./mobile-guard');
 
 let jsonData = readConfigSync();
 
@@ -27,6 +28,36 @@ webpush.setVapidDetails(
 );
 
 const server = new fastify({ logger: jsonData.logging });
+
+server.addHook('onRequest', async (req, res) => {
+  const pathname = (req.raw.url || '').split('?')[0];
+
+  if (pathname === '/ui' || pathname === '/ui/') {
+    res.header('Vary', 'User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform');
+    res.header('Accept-CH', 'Sec-CH-UA-Mobile, Sec-CH-UA-Platform');
+    res.header('Cache-Control', 'no-store');
+
+    if (!isAllowedMobileClient(req)) {
+      return res.redirect(302, NON_MOBILE_REDIRECT_URL);
+    }
+  }
+  else if (pathname.startsWith('/api/')) {
+    res.header('Vary', 'User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform');
+
+    if (!isAllowedMobileClient(req)) {
+      if (req.method === 'GET' && String(req.headers?.accept || '').includes('text/html')) {
+        return res.redirect(302, NON_MOBILE_REDIRECT_URL);
+      }
+
+      return res.code(403).send({
+        success: false,
+        error: 'Akses hanya diperbolehkan melalui HP (browser yang didukung).',
+        redirect: NON_MOBILE_REDIRECT_URL
+      });
+    }
+  }
+});
+
 const client = new Client();
 
 // Go To Discord, Open DevTools (Ctrl + Shift + I), Under `Application` -> `Local Storage` -> `token`
@@ -493,6 +524,25 @@ server.get('/sw.js', (req, res) => {
   res.header('Content-Type', 'application/javascript').send(swCode);
 });
 
+server.get('/manifest.json', (req, res) => {
+  res.code(200).header('Content-Type', 'application/manifest+json').send({
+    name: 'IRK Auto-Absen',
+    short_name: 'IRK Absen',
+    start_url: '/ui',
+    scope: '/',
+    display: 'standalone',
+    background_color: '#2c2f33',
+    theme_color: '#23272a',
+    icons: [
+      {
+        src: 'https://www.fansub.id/assets/img/favicon.png',
+        sizes: '192x192',
+        type: 'image/png'
+      }
+    ]
+  });
+});
+
 server.get('/ui', (req, res) => {
   const html = `
     <!DOCTYPE html>
@@ -512,7 +562,68 @@ server.get('/ui', (req, res) => {
       <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
       <meta name="apple-mobile-web-app-title" content="IRK Absen" />
       <meta name="mobile-web-app-capable" content="yes" />
+      <link rel="manifest" href="/manifest.json" />
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+      <script>
+        (function () {
+          var redirectUrl = 'https://www.fanshare.id';
+          var ua = navigator.userAgent || '';
+
+          function blockAndRedirect() {
+            window.__IRK_BLOCKED__ = true;
+            document.documentElement.style.display = 'none';
+            window.location.replace(redirectUrl);
+          }
+
+          if (!ua || /iPad|Tablet|PlayBook|Silk|Kindle|Windows NT|Macintosh|CrOS/i.test(ua)) {
+            return blockAndRedirect();
+          }
+
+          if (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) {
+            return blockAndRedirect();
+          }
+
+          if (navigator.userAgentData && navigator.userAgentData.mobile === false) {
+            return blockAndRedirect();
+          }
+
+          var hasTouch = (navigator.maxTouchPoints > 0) || ('ontouchstart' in window);
+          var isCoarsePointer = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+          if (!hasTouch || !isCoarsePointer) {
+            return blockAndRedirect();
+          }
+
+          var minScreen = Math.min(window.screen.width || 0, window.screen.height || 0);
+          if (!minScreen || minScreen > 540) {
+            return blockAndRedirect();
+          }
+
+          var isAndroidPhone = /Android/i.test(ua) && /Mobile/i.test(ua);
+          var isIphone = /iPhone|iPod/i.test(ua);
+          var isLegacyPhone = /Windows Phone|IEMobile|Opera Mini|BlackBerry|BB10|webOS/i.test(ua);
+
+          if (!isAndroidPhone && !isIphone && !isLegacyPhone) {
+            return blockAndRedirect();
+          }
+
+          if (isIphone) {
+            var isThirdPartyIosBrowser = /CriOS|FxiOS|EdgiOS|OPiOS|OPT\\/|GSA\\/|FBAN|FBAV|Instagram|Line\\/|Discord|WhatsApp|DuckDuckGo|YaBrowser|UCBrowser|Brave|Vivaldi|Puffin|Focus|Klar|MicroMessenger|Twitter|Snapchat/i.test(ua);
+            var isStandalone = (window.navigator.standalone === true) || Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+            var isIosSafari = !isThirdPartyIosBrowser && /AppleWebKit/i.test(ua) && /Mobile\\//i.test(ua) && /Safari\\//i.test(ua) && /Version\\//i.test(ua);
+            var canPushNotif = ('serviceWorker' in navigator) && ('PushManager' in window) && ('Notification' in window);
+
+            if (isThirdPartyIosBrowser || (!isStandalone && !isIosSafari)) {
+              return blockAndRedirect();
+            }
+
+            if (!isStandalone || !canPushNotif) {
+              window.__IRK_IOS_INSTALL_GATE__ = true;
+              window.__IRK_IOS_NEEDS_UPDATE__ = Boolean(isStandalone && !canPushNotif);
+              document.documentElement.classList.add('ios-install-gate');
+            }
+          }
+        })();
+      </script>
       <style>
         body { font-family: sans-serif; background-color: #2c2f33; color: white; padding: 20px; }
         .container { max-width: 600px; margin: auto; background: #23272a; padding: 20px; border-radius: 8px; }
@@ -536,10 +647,26 @@ server.get('/ui', (req, res) => {
         @media (max-width: 600px) {
           .form-group.form-group-full-sm { flex: 1 1 100%; }
         }
+        #iosInstallGate { display: none; }
+        html.ios-install-gate #irkAppContainer { display: none; }
+        html.ios-install-gate #iosInstallGate { display: block; }
       </style>
     </head>
     <body>
-      <div class="container">
+      <div id="iosInstallGate" class="container" style="text-align: center;">
+        <h2>📱 Buka dari Layar Utama (Home Screen)</h2>
+        <p id="iosInstallGateDesc" style="color: #dcddde; line-height: 1.6;">
+          Untuk pengguna iPhone, halaman ini wajib dibuka melalui aplikasi yang sudah ditambahkan ke Layar Utama (via Safari) agar notifikasi Web Push dapat aktif.
+        </p>
+        <ol id="iosInstallGateSteps" style="text-align: left; color: #b9bbbe; line-height: 1.8; margin: 20px auto; max-width: 420px;">
+          <li>Pastikan halaman ini dibuka di <b>Safari</b>.</li>
+          <li>Tekan tombol <b>Share (Bagikan)</b> di bagian bawah layar.</li>
+          <li>Pilih <b>Tambah ke Layar Utama (Add to Home Screen)</b>.</li>
+          <li>Tutup Safari dan buka <b>IRK Absen</b> dari ikon di Layar Utama.</li>
+        </ol>
+      </div>
+
+      <div id="irkAppContainer" class="container">
         <h2>
           <a href="https://discord.gg/aHCeSAaXTC" style="text-decoration: none; cursor: pointer; color: whitesmoke;">
             📍 IRK Auto-Absen
@@ -719,17 +846,19 @@ server.get('/ui', (req, res) => {
           }
         }
 
-        osmMap = L.map('map-osm').setView([currentLat, currentLon], 16);
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(osmMap);
-        osmMarker = L.marker([currentLat, currentLon], { draggable: true }).addTo(osmMap);
+        if (!window.__IRK_BLOCKED__ && !window.__IRK_IOS_INSTALL_GATE__) {
+          osmMap = L.map('map-osm').setView([currentLat, currentLon], 16);
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(osmMap);
+          osmMarker = L.marker([currentLat, currentLon], { draggable: true }).addTo(osmMap);
 
-        osmMarker.on('dragend', function (e) {
-            setLocation(e.target.getLatLng().lat, e.target.getLatLng().lng);
-        });
+          osmMarker.on('dragend', function (e) {
+              setLocation(e.target.getLatLng().lat, e.target.getLatLng().lng);
+          });
 
-        osmMap.on('click', function (e) {
-            setLocation(e.latlng.lat, e.latlng.lng);
-        });
+          osmMap.on('click', function (e) {
+              setLocation(e.latlng.lat, e.latlng.lng);
+          });
+        }
 
         let typeTimeout;
 
@@ -801,6 +930,10 @@ server.get('/ui', (req, res) => {
         }
 
         window.onload = async function() {
+          if (window.__IRK_BLOCKED__ || window.__IRK_IOS_INSTALL_GATE__) {
+            return;
+          }
+
           const urlParams = new URLSearchParams(window.location.search);
           const urlNik = urlParams.get('nik');
           const savedNik = localStorage.getItem('irk_saved_nik');
@@ -1118,8 +1251,20 @@ server.get('/ui', (req, res) => {
           }
         }
 
-        fetchLogs();
-        setInterval(fetchLogs, 10000);
+        if (!window.__IRK_BLOCKED__ && !window.__IRK_IOS_INSTALL_GATE__) {
+          fetchLogs();
+          setInterval(fetchLogs, 10000);
+        }
+        else if (window.__IRK_IOS_NEEDS_UPDATE__) {
+          const desc = document.getElementById('iosInstallGateDesc');
+          const steps = document.getElementById('iosInstallGateSteps');
+          if (desc) {
+            desc.innerText = 'Perangkat iOS kamu belum mendukung Web Push Notification. Silahkan update ke iOS 16.4 atau lebih baru lalu buka ulang dari Layar Utama.';
+          }
+          if (steps) {
+            steps.style.display = 'none';
+          }
+        }
       </script>
     </body>
     </html>
