@@ -746,6 +746,21 @@ async function startIrk(current_date, discordId, userNik, userPassword, lat = nu
       return false;
     }
 
+    try {
+      const { config: updatedConfig } = await updateConfig(cfg => {
+        const idx = (cfg.irk?.accounts || []).findIndex(d => d.nik === userNik);
+        if (idx < 0 || !cfg.irk.accounts[idx].error_count) {
+          return false;
+        }
+        cfg.irk.accounts[idx].error_count = 0;
+        return true;
+      });
+      jsonData = updatedConfig;
+    }
+    catch (err) {
+      console.error(`Gagal reset error_count untuk NIK ${userNik}:`, err);
+    }
+
     let cookies = loginResponse.headers.raw()['set-cookie']
       .map(c => c.split(';')[0])
       .join('; ');
